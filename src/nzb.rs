@@ -102,25 +102,15 @@ impl NzbDocument {
         } else if !video_files.is_empty() {
             &video_files
         } else {
-            let non_aux: Vec<&NzbFile> = non_empty
-                .iter()
-                .copied()
-                .filter(|f| !is_auxiliary_filename(&f.filename))
-                .collect();
-            if !non_aux.is_empty() {
-                return non_aux.into_iter().max_by_key(|f| f.total_bytes);
-            }
-            return non_empty.into_iter().max_by_key(|f| f.total_bytes);
+            return None;
         };
 
-        if let Some(ep) = episode
-            && let Some(matched) = preferred_pool
+        if let Some(ep) = episode {
+            return preferred_pool
                 .iter()
                 .copied()
                 .filter(|f| filename_matches_episode(&f.filename, ep))
-                .max_by_key(|f| f.total_bytes)
-        {
-            return Some(matched);
+                .max_by_key(|f| f.total_bytes);
         }
 
         preferred_pool.iter().copied().max_by_key(|f| f.total_bytes)
@@ -523,33 +513,6 @@ fn is_video_filename(filename: &str) -> bool {
     )
 }
 
-fn is_auxiliary_filename(filename: &str) -> bool {
-    matches!(
-        extension_lower(filename).as_deref(),
-        Some(
-            "par2"
-                | "par"
-                | "nfo"
-                | "sfv"
-                | "nzb"
-                | "txt"
-                | "srt"
-                | "ass"
-                | "ssa"
-                | "sub"
-                | "idx"
-                | "jpg"
-                | "jpeg"
-                | "png"
-                | "webp"
-                | "m3u"
-                | "cue"
-                | "srr"
-                | "srs"
-        )
-    )
-}
-
 fn is_sample_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     lower.contains(".sample.")
@@ -573,11 +536,31 @@ fn filename_matches_episode(filename: &str, episode: &EpisodeRef) -> bool {
         if lower.contains(&s_x_e) {
             return true;
         }
+        // Reject files explicitly tagged with a different season (e.g. S02E01 when requesting S01E01).
+        if has_explicit_season_marker(&lower) {
+            return false;
+        }
     }
     let e_pad = format!("e{ep:02}");
     let dash_pad = format!("- {ep:02}");
     let dot_pad = format!(".{ep:02}.");
     lower.contains(&e_pad) || lower.contains(&dash_pad) || lower.contains(&dot_pad)
+}
+
+fn has_explicit_season_marker(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b's'
+            && i + 4 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3] == b'e'
+            && bytes[i + 4].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -667,5 +650,30 @@ mod tests {
             .select_primary_video_file(Some(&ep))
             .expect("episode 2 selected");
         assert_eq!(selected.filename, "Series.S01E02.1080p.mkv");
+
+        // Unmatched episode must return None instead of falling back to largest file.
+        let missing_ep = EpisodeRef {
+            season_number: Some(1),
+            episode_number: 9,
+            ..Default::default()
+        };
+        assert!(doc.select_primary_video_file(Some(&missing_ep)).is_none());
+
+        // Different season must not match via bare `e01`.
+        let wrong_season = EpisodeRef {
+            season_number: Some(2),
+            episode_number: 1,
+            ..Default::default()
+        };
+        assert!(doc.select_primary_video_file(Some(&wrong_season)).is_none());
+    }
+
+    #[test]
+    fn rejects_par2_only_nzb_without_video_files() {
+        let xml = br#"<nzb>
+          <file subject="&quot;Release.vol00+10.par2&quot;"><segments><segment bytes="50000" number="1">p1@example.invalid</segment></segments></file>
+        </nzb>"#;
+        let doc = parse_nzb(xml).expect("valid par2-only NZB");
+        assert!(doc.select_primary_video_file(None).is_none());
     }
 }
