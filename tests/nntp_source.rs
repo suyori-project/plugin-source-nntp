@@ -8,10 +8,9 @@ use http::Uri;
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::connectrpc::client::{ClientConfig, ServiceTransport};
 use suyori_contracts::connectrpc::{ConnectRpcService, ErrorCode, Protocol};
-use suyori_contracts::suyori::common::v1::DeliveryMode;
 use suyori_contracts::suyori::plugin::v1::{
     AvailabilityState, CheckAvailabilityRequest, GetSourceCapabilitiesRequest, ReleaseCandidate,
-    ReleaseProtocol, ReleaseSourceSessionRequest, ResolveStreamRequest, SourcePluginServiceClient,
+    ReleaseProtocol, ResolveStreamRequest, SourcePluginServiceClient,
 };
 use suyori_plugin_sdk::conformance::assert_plugin_conformance;
 use suyori_plugin_source_nntp::{
@@ -159,7 +158,7 @@ async fn capabilities_report_usenet_nzb_support() {
             ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB
         )]
     );
-    assert!(caps.supports_byte_range_stream);
+    assert!(!caps.supports_byte_range_stream);
     assert!(!caps.supports_direct_redirect);
 }
 
@@ -260,8 +259,8 @@ async fn mock_tcp_nntp_stat_availability_and_resolve_stream() {
         EnumValue::from(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE)
     );
 
-    // 2. ResolveStream succeeds for complete NZB and registers tracked session.
-    let resolve_resp = client
+    // 2. ResolveStream fails closed with Unimplemented until real NNTP byte-range streaming exists.
+    let err = client
         .resolve_stream(ResolveStreamRequest {
             candidate: MessageField::some(ReleaseCandidate {
                 candidate_id: "c_complete".into(),
@@ -273,54 +272,8 @@ async fn mock_tcp_nntp_stat_availability_and_resolve_stream() {
             ..Default::default()
         })
         .await
-        .expect("ResolveStream complete NZB")
-        .into_view()
-        .to_owned_message();
-
-    let stream = resolve_resp.stream.into_option().expect("stream set");
-    assert!(!stream.session_id.is_empty());
-    assert_eq!(
-        stream.delivery_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_DIRECT_STREAM)
-    );
-    assert!(
-        stream
-            .stream_url
-            .starts_with("http://127.0.0.1:8081/nntp-streams/")
-    );
-    assert_eq!(stream.container, "matroska");
-    assert_eq!(stream.video_codec, "hevc");
-    assert_eq!(stream.audio_codec, "flac");
-    assert_eq!(stream.width, 1920);
-    assert_eq!(stream.height, 1080);
-    assert_eq!(stream.size_bytes, 3_145_728);
-    assert!(stream.supports_byte_range);
-    assert!(stream.expires_at.is_set());
-    assert_eq!(plugin.active_session_count().await, 1);
-
-    // 3. ResolveStream fails with NotFound when a segment returns 430.
-    let err = client
-        .resolve_stream(ResolveStreamRequest {
-            candidate: MessageField::some(ReleaseCandidate {
-                candidate_id: "c_missing".into(),
-                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
-                ..Default::default()
-            }),
-            raw_payload: MISSING_SEGMENT_NZB.as_bytes().to_vec(),
-            ..Default::default()
-        })
-        .await
-        .expect_err("missing segment must fail");
-    assert_eq!(err.code, ErrorCode::NotFound);
-
-    // 4. ReleaseSourceSession cleans up session handle.
-    client
-        .release_source_session(ReleaseSourceSessionRequest {
-            session_id: stream.session_id,
-            ..Default::default()
-        })
-        .await
-        .expect("release NNTP session");
+        .expect_err("ResolveStream must fail closed until article streaming is implemented");
+    assert_eq!(err.code, ErrorCode::Unimplemented);
     assert_eq!(plugin.active_session_count().await, 0);
 
     let _ = std::fs::remove_dir_all(&secret_dir);

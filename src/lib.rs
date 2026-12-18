@@ -12,21 +12,21 @@ pub mod nzb;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use suyori_contracts::CONTRACT_VERSION;
 use suyori_contracts::buffa::{EnumValue, MessageField};
-use suyori_contracts::buffa_types::google::protobuf::{Struct, Timestamp, value};
+use suyori_contracts::buffa_types::google::protobuf::{Struct, value};
 use suyori_contracts::connectrpc::{
     ConnectError, Encodable, RequestContext, Response, Router, ServiceRequest, ServiceResult,
 };
-use suyori_contracts::suyori::common::v1::{DeliveryMode, HdrProfile, MediaDomain};
+use suyori_contracts::suyori::common::v1::MediaDomain;
 use suyori_contracts::suyori::plugin::v1::{
     AvailabilityState, CandidateAvailability, CheckAvailabilityRequest, CheckAvailabilityResponse,
-    GetSourceCapabilitiesRequest, GetSourceCapabilitiesResponse, MediaStreamDescriptor,
-    PluginCategory, PluginManifest, ReleaseCandidate, ReleaseProtocol, ReleaseSourceSessionRequest,
-    ReleaseSourceSessionResponse, ResolveStreamRequest, ResolveStreamResponse, SourceCapabilities,
-    SourcePluginService, SourcePluginServiceExt,
+    GetSourceCapabilitiesRequest, GetSourceCapabilitiesResponse, PluginCategory, PluginManifest,
+    ReleaseCandidate, ReleaseProtocol, ReleaseSourceSessionRequest, ReleaseSourceSessionResponse,
+    ResolveStreamRequest, ResolveStreamResponse, SourceCapabilities, SourcePluginService,
+    SourcePluginServiceExt,
 };
 use suyori_plugin_sdk::{
     ConfigValidation, HealthReport, ManifestBuilder, PluginLifecycle, PluginServer,
@@ -34,7 +34,6 @@ use suyori_plugin_sdk::{
 use thiserror::Error;
 use tokio::sync::RwLock;
 use url::Url;
-use uuid::Uuid;
 
 pub use nntp::{
     ArticleStatus, DEFAULT_NNTP_TLS_PORT, NntpClient, NntpCredentials, NntpError, NntpProber,
@@ -236,11 +235,6 @@ impl NntpSourcePlugin {
     /// Look up a currently tracked session by ID.
     pub async fn get_session(&self, session_id: &str) -> Option<ActiveNntpSession> {
         self.inner.sessions.read().await.get(session_id).cloned()
-    }
-
-    async fn prune_expired_sessions(&self, now_unix: i64) {
-        let mut sessions = self.inner.sessions.write().await;
-        sessions.retain(|_, s| s.expires_at_unix > now_unix);
     }
 
     async fn check_single_candidate(
@@ -506,7 +500,7 @@ impl SourcePluginService for NntpSourcePlugin {
                 )],
                 supports_instant_cache_check: false,
                 supports_direct_redirect: false,
-                supports_byte_range_stream: true,
+                supports_byte_range_stream: false,
                 supports_uncached_acquisition: false,
                 supports_prewarm: false,
                 ..Default::default()
@@ -560,101 +554,12 @@ impl SourcePluginService for NntpSourcePlugin {
             ));
         }
 
-        let doc = parse_nzb(&req.raw_payload)
+        let _doc = parse_nzb(&req.raw_payload)
             .map_err(|err| ConnectError::invalid_argument(format!("invalid NZB payload: {err}")))?;
 
-        let episode = req.episode.into_option();
-        let selected_file = doc
-            .select_primary_video_file(episode.as_ref())
-            .cloned()
-            .ok_or_else(|| {
-                ConnectError::not_found("NZB document contains no playable media file")
-            })?;
-
-        if let Some(prober) = &self.inner.prober {
-            let sample_ids =
-                nzb::sample_file_segments(&selected_file, self.inner.config.probe_sample_segments);
-            let probe_results =
-                prober
-                    .probe_articles(&sample_ids)
-                    .await
-                    .map_err(|err| match err {
-                        NntpError::AuthFailed { .. } => {
-                            ConnectError::permission_denied(err.to_string())
-                        }
-                        other => ConnectError::unavailable(format!("NNTP probe failed: {other}")),
-                    })?;
-
-            if probe_results
-                .iter()
-                .any(|(_, status)| *status != ArticleStatus::Available)
-            {
-                return Err(ConnectError::not_found(
-                    "one or more NZB segments are unavailable on the configured NNTP server",
-                ));
-            }
-        }
-
-        let now_unix = current_unix_seconds();
-        self.prune_expired_sessions(now_unix).await;
-
-        let ttl_secs = i64::try_from(self.inner.config.session_ttl.as_secs()).unwrap_or(3600);
-        let expires_at_unix = now_unix.saturating_add(ttl_secs);
-        let session_id = Uuid::now_v7().to_string();
-
-        let stream_url = format!(
-            "{}/{}",
-            self.inner.config.stream_base_url.trim_end_matches('/'),
-            session_id
-        );
-
-        let hints = infer_media_hints(&selected_file.filename, &candidate);
-        let size_bytes = selected_file.total_bytes;
-
-        {
-            let mut sessions = self.inner.sessions.write().await;
-            sessions.insert(
-                session_id.clone(),
-                ActiveNntpSession {
-                    candidate_id: candidate.candidate_id.clone(),
-                    file: selected_file,
-                    expires_at_unix,
-                },
-            );
-        }
-
-        tracing::info!(
-            session_id = %session_id,
-            candidate_id = %candidate.candidate_id,
-            size_bytes = size_bytes,
-            container = %hints.container,
-            "registered NNTP on-demand stream session"
-        );
-
-        let descriptor = MediaStreamDescriptor {
-            session_id,
-            delivery_mode: EnumValue::from(DeliveryMode::DELIVERY_MODE_DIRECT_STREAM),
-            stream_url,
-            container: hints.container,
-            video_codec: hints.video_codec,
-            audio_codec: hints.audio_codec,
-            hdr_profile: EnumValue::from(hints.hdr_profile),
-            width: hints.width,
-            height: hints.height,
-            size_bytes,
-            supports_byte_range: true,
-            expires_at: MessageField::some(Timestamp {
-                seconds: expires_at_unix,
-                nanos: 0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        Ok(Response::new(ResolveStreamResponse {
-            stream: MessageField::some(descriptor),
-            ..Default::default()
-        }))
+        Err::<Response<ResolveStreamResponse>, ConnectError>(ConnectError::unimplemented(
+            "NNTP article body retrieval, yEnc decoding, and HTTP byte-range streaming are not yet implemented",
+        ))
     }
 
     async fn release_source_session<'a>(
@@ -723,126 +628,5 @@ fn parse_env_bool(name: &str, raw: &str) -> Result<bool, NntpSourceError> {
         _ => Err(NntpSourceError::Config(format!(
             "{name} must be a boolean (`true` or `false`)"
         ))),
-    }
-}
-
-fn current_unix_seconds() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_secs()).unwrap_or(i64::MAX)
-}
-
-#[derive(Debug, Default)]
-struct MediaHints {
-    container: String,
-    video_codec: String,
-    audio_codec: String,
-    hdr_profile: HdrProfile,
-    width: u32,
-    height: u32,
-}
-
-fn infer_media_hints(filename: &str, candidate: &ReleaseCandidate) -> MediaHints {
-    let combined = format!("{} {}", candidate.title, filename).to_ascii_lowercase();
-    let container = candidate
-        .attributes
-        .get("container")
-        .cloned()
-        .or_else(|| container_from_filename(filename).map(str::to_owned))
-        .unwrap_or_default();
-
-    let video_codec = candidate
-        .attributes
-        .get("video_codec")
-        .cloned()
-        .or_else(|| {
-            if combined.contains("av1") {
-                Some("av1".to_owned())
-            } else if combined.contains("hevc")
-                || combined.contains("h265")
-                || combined.contains("h.265")
-                || combined.contains("x265")
-            {
-                Some("hevc".to_owned())
-            } else if combined.contains("vp9") {
-                Some("vp9".to_owned())
-            } else if combined.contains("h264")
-                || combined.contains("h.264")
-                || combined.contains("x264")
-                || combined.contains("avc")
-            {
-                Some("h264".to_owned())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-
-    let audio_codec = candidate
-        .attributes
-        .get("audio_codec")
-        .cloned()
-        .or_else(|| {
-            if combined.contains("flac") {
-                Some("flac".to_owned())
-            } else if combined.contains("opus") {
-                Some("opus".to_owned())
-            } else if combined.contains("eac3") || combined.contains("ddp") {
-                Some("eac3".to_owned())
-            } else if combined.contains("ac3") {
-                Some("ac3".to_owned())
-            } else if combined.contains("dts") {
-                Some("dts".to_owned())
-            } else if combined.contains("aac") {
-                Some("aac".to_owned())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-
-    let hdr_profile = if combined.contains("dovi") || combined.contains("dolby.vision") {
-        HdrProfile::HDR_PROFILE_DOLBY_VISION
-    } else if combined.contains("hdr10+") {
-        HdrProfile::HDR_PROFILE_HDR10_PLUS
-    } else if combined.contains("hdr10") || combined.contains("hdr") {
-        HdrProfile::HDR_PROFILE_HDR10
-    } else if combined.contains("hlg") {
-        HdrProfile::HDR_PROFILE_HLG
-    } else {
-        HdrProfile::HDR_PROFILE_UNSPECIFIED
-    };
-
-    let (width, height) = if combined.contains("2160p") || combined.contains("4k") {
-        (3840, 2160)
-    } else if combined.contains("1080p") {
-        (1920, 1080)
-    } else if combined.contains("720p") {
-        (1280, 720)
-    } else {
-        (0, 0)
-    };
-
-    MediaHints {
-        container,
-        video_codec,
-        audio_codec,
-        hdr_profile,
-        width,
-        height,
-    }
-}
-
-fn container_from_filename(name: &str) -> Option<&'static str> {
-    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    match ext.as_str() {
-        "mkv" => Some("matroska"),
-        "mp4" | "m4v" => Some("mp4"),
-        "webm" => Some("webm"),
-        "ts" | "m2ts" | "mts" => Some("mpegts"),
-        "mov" => Some("mov"),
-        "avi" => Some("avi"),
-        _ => None,
     }
 }
