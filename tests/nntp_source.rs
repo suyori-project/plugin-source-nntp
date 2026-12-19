@@ -9,8 +9,9 @@ use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::connectrpc::client::{ClientConfig, ServiceTransport};
 use suyori_contracts::connectrpc::{ConnectRpcService, ErrorCode, Protocol};
 use suyori_contracts::suyori::plugin::v1::{
-    AvailabilityState, CheckAvailabilityRequest, GetSourceCapabilitiesRequest, ReleaseCandidate,
-    ReleaseProtocol, ResolveStreamRequest, SourcePluginServiceClient,
+    AvailabilityState, CheckAvailabilityRequest, GetSourceCapabilitiesRequest,
+    PrewarmCandidateRequest, ReleaseCandidate, ReleaseProtocol, ResolveStreamRequest,
+    SourcePluginServiceClient,
 };
 use suyori_plugin_sdk::conformance::assert_plugin_conformance;
 use suyori_plugin_source_nntp::{
@@ -160,6 +161,29 @@ async fn capabilities_report_usenet_nzb_support() {
     );
     assert!(!caps.supports_byte_range_stream);
     assert!(!caps.supports_direct_redirect);
+    assert!(!caps.supports_prewarm);
+    let error = client
+        .prewarm_candidate(PrewarmCandidateRequest::default())
+        .await
+        .expect_err("unsupported");
+    assert_eq!(error.code, ErrorCode::Unimplemented);
+    let availability = client
+        .check_availability(CheckAvailabilityRequest {
+            candidates: vec![ReleaseCandidate {
+                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
+                payload_uri: "https://example.invalid/release.nzb".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .expect("availability")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        availability.items[0].state,
+        EnumValue::from(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE)
+    );
 }
 
 #[tokio::test]
@@ -242,7 +266,7 @@ async fn mock_tcp_nntp_stat_availability_and_resolve_stream() {
 
     assert_eq!(
         by_id["c_complete"].state,
-        EnumValue::from(AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE)
+        EnumValue::from(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE)
     );
     assert_eq!(
         by_id["c_complete"].matched_file_names,
