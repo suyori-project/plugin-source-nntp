@@ -16,8 +16,8 @@ crc32fast = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 quick-xml = "0.42"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df54ad80fbcccd8d5822c88670abd6800d824b43" }
-suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df54ad80fbcccd8d5822c88670abd6800d824b43" }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "f2deb85345679ed53352d5b0cf6e57e44abe9209" }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "f2deb85345679ed53352d5b0cf6e57e44abe9209" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
