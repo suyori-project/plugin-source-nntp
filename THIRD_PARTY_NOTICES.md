@@ -1,11 +1,14 @@
-# Third-Party Notices
+# Third-party notices
 
-`suyori-project/plugin-source-nntp` is licensed under `AGPL-3.0-or-later`.
+`suyori-plugin-source-nntp` is licensed under `AGPL-3.0-or-later`. [Cargo.lock](Cargo.lock) records the exact dependency versions. [deny.toml](deny.toml) defines license and advisory checks.
 
-Key upstream dependencies (audited via `deny.toml` and `cargo-deny` in CI):
-- `suyori-contracts`, `suyori-plugin-sdk` (`MIT OR Apache-2.0`) — Suyori ConnectRPC v1 contracts and plugin runtime SDK
-- `quick-xml` (`MIT`) — Pure-Rust NZB XML parser
-- `rustls`, `tokio-rustls` (`Apache-2.0 OR ISC OR MIT`) — Pure-Rust TLS transport
-- `webpki-roots` (`CDLA-Permissive-2.0`) — Mozilla CA root certificates for TLS verification
-- `tokio`, `tracing`, `tracing-subscriber` (`MIT`) — Async runtime and structured logging
-- `thiserror`, `url`, `uuid` (`MIT OR Apache-2.0`) — Typed errors, URL validation, and session IDs
+| Dependencies | SPDX license |
+| --- | --- |
+| `suyori-contracts`, `suyori-plugin-sdk` | `MIT OR Apache-2.0` |
+| `aws-lc-rs` | `ISC AND (Apache-2.0 OR ISC)` |
+| `rustls` | `Apache-2.0 OR ISC OR MIT` |
+| `webpki-roots` | `CDLA-Permissive-2.0` |
+| `bytes`, `quick-xml`, `tokio`, `tokio-util`, `tracing`, `tracing-subscriber` | `MIT` |
+| `base64`, `crc32fast`, `futures-util`, `http`, `thiserror`, `tokio-rustls`, `url`, `uuid` | `MIT OR Apache-2.0` |
+
+The container tests invoke system-installed FFmpeg, ffprobe and OpenSSL. They are excluded from the plugin runtime image.

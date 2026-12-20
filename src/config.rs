@@ -1,39 +1,41 @@
-//! Environment configuration and secret file references.
+//! Startup configuration. Never read credentials directly from environment variables.
+
 use crate::{DEFAULT_NNTP_TLS_PORT, NntpCredentials, NntpError, NntpServerConfig};
-use std::time::Duration;
+use std::{env, time::Duration};
 use thiserror::Error;
 use url::Url;
-/// Default stream base URL advertised in resolved descriptors.
+
+/// Public HTTP route prefix advertised by the standalone server.
 pub const DEFAULT_STREAM_BASE_URL: &str = "http://127.0.0.1:8081/streams";
-
-/// Default stream session TTL in seconds.
+/// Default session lifetime, in seconds.
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 3600;
-
-/// Default number of NZB segments sampled via `STAT` per availability or resolve probe.
+/// Default number of representative articles to probe with STAT.
 pub const DEFAULT_PROBE_SAMPLE_SEGMENTS: usize = 3;
 
-/// Errors returned while loading configuration for the NNTP source plugin.
+/// Errors loading the NNTP source.
 #[derive(Debug, Error)]
 pub enum NntpSourceError {
-    /// Invalid configuration parameter.
-    #[error("invalid configuration: {0}")]
-    Config(String),
-
-    /// Failed initializing NNTP credentials or parameters.
-    #[error("NNTP configuration error: {0}")]
+    /// Invalid configuration, naming only the offending key.
+    #[error("invalid or missing NNTP setting: {0}")]
+    Config(&'static str),
+    /// Invalid NNTP server or credentials.
+    #[error("NNTP server configuration error: {0}")]
     Nntp(#[from] NntpError),
+    /// Ephemeral stream signing key could not be generated.
+    #[error("stream signing initialization failed")]
+    Signing,
 }
 
-/// Runtime configuration for [`crate::NntpSourcePlugin`].
+/// Runtime settings shared by the standalone and mounted HTTP service.
 #[derive(Debug, Clone)]
 pub struct NntpSourceConfig {
-    /// Optional upstream NNTP server configuration (defaults to TLS on port `563`).
+    /// An upstream is mandatory for a playback mount.
     pub server: Option<NntpServerConfig>,
-    /// Internal HTTP stream URL base advertised in `MediaStreamDescriptor.stream_url`.
+    /// Absolute HTTP(S) origin and mount path ending in /streams.
     pub stream_base_url: String,
-    /// Lifetime of resolved NZB streaming sessions.
+    /// Absolute lifetime of each signed session.
     pub session_ttl: Duration,
-    /// Number of representative segments probed via `STAT` when a live NNTP server is configured.
+    /// Maximum number of representative articles to probe by STAT.
     pub probe_sample_segments: usize,
 }
 
@@ -41,7 +43,7 @@ impl Default for NntpSourceConfig {
     fn default() -> Self {
         Self {
             server: None,
-            stream_base_url: DEFAULT_STREAM_BASE_URL.to_owned(),
+            stream_base_url: DEFAULT_STREAM_BASE_URL.into(),
             session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECS),
             probe_sample_segments: DEFAULT_PROBE_SAMPLE_SEGMENTS,
         }
@@ -49,120 +51,125 @@ impl Default for NntpSourceConfig {
 }
 
 impl NntpSourceConfig {
-    /// Load configuration from standard `SUYORI_NNTP_*` environment variables.
-    ///
-    /// Passwords are loaded strictly from `file://` secret files via
-    /// [`suyori_plugin_sdk::read_secret_file`].
+    /// Validate configuration before exposing a stream route.
+    pub fn validate(&self) -> Result<(), NntpSourceError> {
+        let err = NntpSourceError::Config;
+        self.server.as_ref().ok_or(err("host"))?.validate()?;
+        if !valid_stream_base(&self.stream_base_url) {
+            return Err(err("stream_base_url"));
+        }
+        if !(1..=86400).contains(&self.session_ttl.as_secs()) {
+            return Err(err("session_ttl_secs"));
+        }
+        if !(1..=3).contains(&self.probe_sample_segments) {
+            return Err(err("probe_sample_segments"));
+        }
+        Ok(())
+    }
+
+    /// Load the standalone binary's SUYORI_NNTP_* environment settings.
     pub fn from_env() -> Result<Self, NntpSourceError> {
-        let mut config = Self::default();
-
-        if let Ok(base) = std::env::var("SUYORI_NNTP_STREAM_BASE_URL") {
-            let trimmed = base.trim();
-            if !trimmed.is_empty() {
-                Url::parse(trimmed).map_err(|err| {
-                    NntpSourceError::Config(format!(
-                        "invalid SUYORI_NNTP_STREAM_BASE_URL `{trimmed}`: {err}"
-                    ))
-                })?;
-                config.stream_base_url = trimmed.to_owned();
-            }
-        }
-
-        if let Ok(raw_ttl) = std::env::var("SUYORI_NNTP_SESSION_TTL_SECS") {
-            let secs: u64 = raw_ttl.trim().parse().map_err(|_| {
-                NntpSourceError::Config(
-                    "SUYORI_NNTP_SESSION_TTL_SECS must be a positive integer".into(),
-                )
-            })?;
-            if secs == 0 {
-                return Err(NntpSourceError::Config(
-                    "SUYORI_NNTP_SESSION_TTL_SECS must be greater than zero".into(),
-                ));
-            }
-            config.session_ttl = Duration::from_secs(secs);
-        }
-
-        let timeout_secs = if let Ok(raw_timeout) = std::env::var("SUYORI_NNTP_TIMEOUT_SECS") {
-            let secs: u64 = raw_timeout.trim().parse().map_err(|_| {
-                NntpSourceError::Config(
-                    "SUYORI_NNTP_TIMEOUT_SECS must be a positive integer".into(),
-                )
-            })?;
-            if secs == 0 {
-                return Err(NntpSourceError::Config(
-                    "SUYORI_NNTP_TIMEOUT_SECS must be greater than zero".into(),
-                ));
-            }
-            secs
-        } else {
-            15
+        let err = NntpSourceError::Config;
+        let host = setting("HOST")?.ok_or(err("HOST"))?;
+        let mut server = NntpServerConfig::tls(host);
+        server.port = number("PORT", u64::from(DEFAULT_NNTP_TLS_PORT))?
+            .try_into()
+            .map_err(|_| err("PORT"))?;
+        server.tls = match setting("TLS")?.as_deref() {
+            None | Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            _ => return Err(err("TLS")),
         };
-
-        if let Ok(host) = std::env::var("SUYORI_NNTP_HOST") {
-            let trimmed_host = host.trim();
-            if !trimmed_host.is_empty() {
-                let port = match std::env::var("SUYORI_NNTP_PORT") {
-                    Ok(raw) => raw.trim().parse::<u16>().map_err(|_| {
-                        NntpSourceError::Config("SUYORI_NNTP_PORT must be a valid TCP port".into())
-                    })?,
-                    Err(_) => DEFAULT_NNTP_TLS_PORT,
-                };
-                let tls = match std::env::var("SUYORI_NNTP_TLS") {
-                    Ok(raw) => parse_env_bool("SUYORI_NNTP_TLS", &raw)?,
-                    Err(_) => true,
-                };
-
-                let credentials = load_credentials_from_env()?;
-                let timeout = Duration::from_secs(timeout_secs);
-                config.server = Some(NntpServerConfig {
-                    host: trimmed_host.to_owned(),
-                    port,
-                    tls,
-                    credentials,
-                    connect_timeout: timeout,
-                    command_timeout: timeout,
-                });
-            }
+        if env::var_os("SUYORI_NNTP_USERNAME").is_some()
+            || env::var_os("SUYORI_NNTP_PASSWORD").is_some()
+        {
+            return Err(err("use USER_FILE and PASSWORD_FILE"));
         }
-
+        server.credentials = match (setting("USER_FILE")?, setting("PASSWORD_FILE")?) {
+            (Some(user), Some(password)) => Some(NntpCredentials::from_files(&user, &password)?),
+            (None, None) => None,
+            _ => return Err(err("USER_FILE and PASSWORD_FILE")),
+        };
+        if let Some(ca) = setting("CA_FILE")? {
+            server.set_ca_file(&ca)?;
+        }
+        server.connect_timeout = Duration::from_secs(number("TIMEOUT_SECS", 15)?);
+        server.command_timeout = server.connect_timeout;
+        let config = Self {
+            server: Some(server),
+            stream_base_url: setting("STREAM_BASE_URL")?
+                .unwrap_or_else(|| DEFAULT_STREAM_BASE_URL.into()),
+            session_ttl: Duration::from_secs(number("SESSION_TTL_SECS", DEFAULT_SESSION_TTL_SECS)?),
+            ..Self::default()
+        };
+        config.validate()?;
         Ok(config)
     }
 }
 
-fn load_credentials_from_env() -> Result<Option<NntpCredentials>, NntpSourceError> {
-    let pass_uri = match std::env::var("SUYORI_NNTP_PASSWORD_FILE") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => return Ok(None),
-    };
-    if !pass_uri.starts_with("file://") {
-        return Err(NntpSourceError::Config(
-            "SUYORI_NNTP_PASSWORD_FILE must start with `file://`".into(),
-        ));
-    }
-    if let Ok(user_uri) = std::env::var("SUYORI_NNTP_USER_FILE") {
-        if !user_uri.starts_with("file://") {
-            return Err(NntpSourceError::Config(
-                "SUYORI_NNTP_USER_FILE must start with `file://`".into(),
-            ));
-        }
-        return Ok(Some(NntpCredentials::from_files(&user_uri, &pass_uri)?));
-    }
-    if let Ok(username) = std::env::var("SUYORI_NNTP_USERNAME") {
-        return Ok(Some(NntpCredentials::from_username_and_password_file(
-            username, &pass_uri,
-        )?));
-    }
-    Err(NntpSourceError::Config(
-        "SUYORI_NNTP_PASSWORD_FILE requires SUYORI_NNTP_USERNAME or SUYORI_NNTP_USER_FILE".into(),
-    ))
+pub(crate) fn valid_stream_base(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path().ends_with("/streams")
+            && url.as_str() == value
+    })
 }
 
-fn parse_env_bool(name: &str, raw: &str) -> Result<bool, NntpSourceError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(NntpSourceError::Config(format!(
-            "{name} must be a boolean (`true` or `false`)"
-        ))),
+fn setting(name: &'static str) -> Result<Option<String>, NntpSourceError> {
+    match env::var(format!("SUYORI_NNTP_{name}")) {
+        Ok(v) if !v.trim().is_empty() => Ok(Some(v.trim().into())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        _ => Err(NntpSourceError::Config(name)),
+    }
+}
+
+fn number(name: &'static str, default: u64) -> Result<u64, NntpSourceError> {
+    setting(name)?.map_or(Ok(default), |v| {
+        v.parse().map_err(|_| NntpSourceError::Config(name))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_ambiguous_or_unmounted_base_urls() {
+        assert!(valid_stream_base(
+            "https://media.example.invalid/plugins/source_nntp/streams"
+        ));
+        for url in [
+            "https://example.invalid/stream",
+            "https://example.invalid/streams/",
+            "ftp://example.invalid/streams",
+            "https://user@example.invalid/streams",
+            "https://example.invalid/streams?x=1",
+            "https://example.invalid/streams#x",
+            "https://example.invalid/a/../streams",
+        ] {
+            assert!(!valid_stream_base(url));
+        }
+    }
+
+    #[test]
+    fn settings_bound_probe_count_ttl_and_timeouts() {
+        let mut cfg = NntpSourceConfig {
+            server: Some(NntpServerConfig::tls("news.example.invalid")),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+        cfg.session_ttl = Duration::from_secs(86401);
+        assert!(cfg.validate().is_err());
+        cfg.session_ttl = Duration::from_secs(60);
+        cfg.probe_sample_segments = 0;
+        assert!(cfg.validate().is_err());
+        cfg.probe_sample_segments = 1;
+        cfg.server.as_mut().unwrap().connect_timeout = Duration::ZERO;
+        assert!(cfg.validate().is_err());
     }
 }

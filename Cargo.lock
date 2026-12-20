@@ -286,6 +286,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1217,7 +1226,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "suyori-contracts"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=49a653e6f122072f9696fdc435bbb627a40523fa#49a653e6f122072f9696fdc435bbb627a40523fa"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -1229,7 +1238,7 @@ dependencies = [
 [[package]]
 name = "suyori-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=49a653e6f122072f9696fdc435bbb627a40523fa#49a653e6f122072f9696fdc435bbb627a40523fa"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
 dependencies = [
  "axum",
  "buffa",
@@ -1250,6 +1259,11 @@ dependencies = [
 name = "suyori-plugin-source-nntp"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "bytes",
+ "crc32fast",
+ "futures-util",
  "http",
  "quick-xml",
  "rustls",
@@ -1258,6 +1272,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -1402,6 +1417,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
