@@ -1,304 +1,241 @@
-//! Integration tests for `suyori-plugin-source-nntp` including a mock TCP NNTP server.
-
-use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
-use std::sync::Arc;
+//! Real loopback NNTP and SDK ConnectRPC traffic under a nested runner prefix.
 
 use http::Uri;
-use suyori_contracts::buffa::{EnumValue, MessageField};
-use suyori_contracts::connectrpc::client::{ClientConfig, ServiceTransport};
-use suyori_contracts::connectrpc::{ConnectRpcService, ErrorCode, Protocol};
+use std::net::SocketAddr;
+use suyori_contracts::connectrpc::client::ClientConfig;
+use suyori_contracts::connectrpc::{ErrorCode, Protocol};
 use suyori_contracts::suyori::plugin::v1::{
-    AvailabilityState, CheckAvailabilityRequest, GetSourceCapabilitiesRequest,
-    PrewarmCandidateRequest, ReleaseCandidate, ReleaseProtocol, ResolveStreamRequest,
-    SourcePluginServiceClient,
+    AvailabilityState, CheckAvailabilityRequest, GetSourceCapabilitiesRequest, HealthCheckRequest,
+    PluginServiceClient, PrewarmCandidateRequest, ReleaseCandidate, ReleaseProtocol,
+    ReleaseSourceSessionRequest, ResolveStreamRequest, SourcePluginServiceClient,
 };
-use suyori_plugin_sdk::conformance::assert_plugin_conformance;
+use suyori_plugin_sdk::axum::{self, Router};
+use suyori_plugin_sdk::build_http_client;
+use suyori_plugin_sdk::conformance::{assert_plugin_conformance, assert_plugin_conformance_uri};
 use suyori_plugin_source_nntp::{
-    NntpCredentials, NntpServerConfig, NntpSourceConfig, NntpSourcePlugin, build_router,
-    build_server_from_plugin,
+    NntpServerConfig, NntpSourceConfig, build_router, try_build_axum_router,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
-const COMPLETE_NZB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="uploader@example.invalid" date="1700000000" subject="[1/2] &quot;Anime.01.1080p.HEVC.FLAC.mkv&quot; yEnc (1/2)">
-    <groups><group>alt.binaries.example</group></groups>
-    <segments>
-      <segment bytes="1048576" number="1">seg1@example.invalid</segment>
-      <segment bytes="2097152" number="2">seg2@example.invalid</segment>
-    </segments>
+const NZB: &str = r#"<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file subject="&quot;clip.mkv&quot; yEnc (1/1)">
+    <segments><segment bytes="124" number="1">one@invalid</segment></segments>
   </file>
-  <file poster="uploader@example.invalid" date="1700000000" subject="[2/2] &quot;Anime.01.par2&quot; yEnc (1/1)">
-    <groups><group>alt.binaries.example</group></groups>
-    <segments>
-      <segment bytes="524288" number="1">par1@example.invalid</segment>
-    </segments>
+  <file subject="&quot;clip.par2&quot; yEnc (1/1)">
+    <segments><segment bytes="999" number="1">par@invalid</segment></segments>
   </file>
 </nzb>"#;
 
-const MISSING_SEGMENT_NZB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="uploader@example.invalid" date="1700000000" subject="&quot;Broken.1080p.mkv&quot; yEnc (1/2)">
-    <groups><group>alt.binaries.example</group></groups>
-    <segments>
-      <segment bytes="1048576" number="1">seg1@example.invalid</segment>
-      <segment bytes="1048576" number="2">missing@example.invalid</segment>
-    </segments>
-  </file>
-</nzb>"#;
-
-async fn spawn_mock_nntp_server(
-    expected_user: &'static str,
-    expected_pass: &'static str,
-    available_ids: HashSet<String>,
-) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock NNTP server");
-    let addr = listener.local_addr().expect("mock NNTP local_addr");
-    let available = Arc::new(available_ids);
-
+async fn news() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let available = Arc::clone(&available);
+        while let Ok((socket, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stream);
-                if reader
-                    .get_mut()
-                    .write_all(b"200 Ready mock-nntp\r\n")
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-
-                let mut seen_user: Option<String> = None;
-                let mut authed = false;
-
+                let mut reader = BufReader::new(socket);
+                reader.get_mut().write_all(b"201 ready\r\n").await?;
                 loop {
-                    let mut line = String::new();
-                    let n = reader.read_line(&mut line).await.unwrap_or(0);
-                    if n == 0 {
+                    let mut command = String::new();
+                    if reader.read_line(&mut command).await? == 0 {
                         break;
                     }
-                    let cmd = line.trim_end_matches(['\r', '\n']);
-
-                    let reply = if let Some(user) = cmd.strip_prefix("AUTHINFO USER ") {
-                        seen_user = Some(user.to_owned());
-                        "381 Password required\r\n"
-                    } else if let Some(pass) = cmd.strip_prefix("AUTHINFO PASS ") {
-                        if seen_user.as_deref() == Some(expected_user) && pass == expected_pass {
-                            authed = true;
-                            "281 Authentication accepted\r\n"
-                        } else {
-                            "481 Authentication rejected\r\n"
+                    let response = match command.as_str() {
+                        "QUIT\r\n" => "205 closed\r\n",
+                        "STAT <one@invalid>\r\n" => "223 0 <one@invalid>\r\n",
+                        "BODY <one@invalid>\r\n" => {
+                            "222 0 <one@invalid>\r\n=ybegin line=128 size=9 name=clip.mkv\r\n[\\]^_\x60abc\r\n=yend size=9 crc32=cbf43926\r\n.\r\n"
                         }
-                    } else if let Some(arg) = cmd.strip_prefix("STAT ") {
-                        if !authed {
-                            "480 Authentication required\r\n"
-                        } else if available.contains(arg.trim()) {
-                            "223 0 article retrieved\r\n"
-                        } else {
-                            "430 No article with that message-id\r\n"
-                        }
-                    } else if cmd.eq_ignore_ascii_case("QUIT") {
-                        let _ = reader
-                            .get_mut()
-                            .write_all(b"205 Closing connection\r\n")
-                            .await;
-                        break;
-                    } else {
-                        "500 Unknown command\r\n"
+                        _ => "430 not found\r\n",
                     };
-
-                    if reader.get_mut().write_all(reply.as_bytes()).await.is_err() {
-                        break;
-                    }
+                    reader.get_mut().write_all(response.as_bytes()).await?;
                 }
+                Ok::<_, std::io::Error>(())
             });
         }
     });
-
     addr
 }
 
-fn make_client(
-    router: suyori_contracts::connectrpc::Router,
-) -> SourcePluginServiceClient<
-    ServiceTransport<ConnectRpcService<suyori_contracts::connectrpc::Router>>,
-> {
-    let transport = ServiceTransport::new(ConnectRpcService::new(router));
-    let base_uri: Uri = "http://localhost".parse().expect("valid synthetic URI");
-    let config = ClientConfig::new(base_uri).with_protocol(Protocol::Connect);
-    SourcePluginServiceClient::new(transport, config)
-}
-
-#[tokio::test]
-async fn plugin_conformance_passes() {
-    let router = build_router(NntpSourceConfig::default());
-    assert_plugin_conformance(router)
-        .await
-        .expect("base plugin conformance must pass");
-}
-
-#[tokio::test]
-async fn capabilities_report_usenet_nzb_support() {
-    let client = make_client(build_router(NntpSourceConfig::default()));
-    let resp = client
-        .get_source_capabilities(GetSourceCapabilitiesRequest::default())
-        .await
-        .expect("GetSourceCapabilities RPC")
-        .into_view()
-        .to_owned_message();
-    let caps = resp.capabilities.into_option().expect("capabilities set");
-    assert_eq!(
-        caps.supported_protocols,
-        vec![EnumValue::from(
-            ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB
-        )]
-    );
-    assert!(!caps.supports_byte_range_stream);
-    assert!(!caps.supports_direct_redirect);
-    assert!(!caps.supports_prewarm);
-    let error = client
-        .prewarm_candidate(PrewarmCandidateRequest::default())
-        .await
-        .expect_err("unsupported");
-    assert_eq!(error.code, ErrorCode::Unimplemented);
-    let availability = client
-        .check_availability(CheckAvailabilityRequest {
-            candidates: vec![ReleaseCandidate {
-                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
-                payload_uri: "https://example.invalid/release.nzb".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        })
-        .await
-        .expect("availability")
-        .into_view()
-        .to_owned_message();
-    assert_eq!(
-        availability.items[0].state,
-        EnumValue::from(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE)
-    );
-}
-
-#[tokio::test]
-async fn mock_tcp_nntp_stat_availability_and_resolve_stream() {
-    let mut available = HashSet::new();
-    available.insert("<seg1@example.invalid>".to_owned());
-    available.insert("<seg2@example.invalid>".to_owned());
-
-    let addr = spawn_mock_nntp_server("nntp-reader", "test-nntp-password", available).await;
-
-    let secret_dir = std::env::temp_dir().join(format!("suyori-nntp-test-{}", std::process::id()));
-    std::fs::create_dir_all(&secret_dir).expect("mkdir");
-    let user_file = secret_dir.join("user");
-    let pass_file = secret_dir.join("pass");
-    std::fs::write(&user_file, "nntp-reader\n").expect("write user");
-    std::fs::write(&pass_file, "test-nntp-password\n").expect("write pass");
-
-    let creds = NntpCredentials::from_files(
-        &format!("file://{}", user_file.display()),
-        &format!("file://{}", pass_file.display()),
-    )
-    .expect("load file:// credentials");
-
-    let mut server = NntpServerConfig::plaintext("127.0.0.1", addr.port());
-    server.credentials = Some(creds);
-
+async fn mount(server: SocketAddr) -> (SocketAddr, Uri) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let prefix = "/plugins/news";
+    let base = format!("http://{addr}{prefix}");
     let config = NntpSourceConfig {
-        server: Some(server),
-        stream_base_url: "http://127.0.0.1:8081/nntp-streams".into(),
+        server: Some(NntpServerConfig::plaintext("127.0.0.1", server.port())),
+        stream_base_url: format!("{base}/streams"),
         ..Default::default()
     };
+    let router = Router::new().nest(prefix, try_build_axum_router(config).unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, base.parse().unwrap())
+}
 
-    let plugin = NntpSourcePlugin::new(config);
-    assert_plugin_conformance(build_server_from_plugin(plugin.clone()).into_router())
+async fn get(addr: SocketAddr, url: &str) -> String {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    let uri: Uri = url.parse().unwrap();
+    let path = uri.path_and_query().unwrap().as_str();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=2-4\r\nConnection: close\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+fn candidate(id: &str) -> ReleaseCandidate {
+    ReleaseCandidate {
+        candidate_id: id.into(),
+        protocol: ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn no_route_never_advertises_playback() {
+    use suyori_contracts::connectrpc::ConnectRpcService;
+    use suyori_contracts::connectrpc::client::ServiceTransport;
+    let cfg = NntpSourceConfig::default();
+    assert_plugin_conformance(build_router(cfg.clone()))
         .await
-        .expect("conformance with live mock NNTP server");
-
-    let client = make_client(build_server_from_plugin(plugin.clone()).into_router());
-
-    // 1. CheckAvailability with both complete and missing-article NZBs.
-    let mut complete_attrs = HashMap::new();
-    complete_attrs.insert("nzb_xml".to_owned(), COMPLETE_NZB.to_owned());
-    let mut missing_attrs = HashMap::new();
-    missing_attrs.insert("nzb_xml".to_owned(), MISSING_SEGMENT_NZB.to_owned());
-
-    let avail_resp = client
-        .check_availability(CheckAvailabilityRequest {
-            candidates: vec![
-                ReleaseCandidate {
-                    candidate_id: "c_complete".into(),
-                    protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
-                    attributes: complete_attrs.into_iter().collect(),
-                    ..Default::default()
-                },
-                ReleaseCandidate {
-                    candidate_id: "c_missing".into(),
-                    protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
-                    attributes: missing_attrs.into_iter().collect(),
-                    ..Default::default()
-                },
-                ReleaseCandidate {
-                    candidate_id: "c_wrong_proto".into(),
-                    protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
-                    payload_uri: "https://example.invalid/a.mkv".into(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        })
+        .unwrap();
+    assert!(try_build_axum_router(cfg.clone()).is_err());
+    let transport = ServiceTransport::new(ConnectRpcService::new(build_router(cfg)));
+    let client = SourcePluginServiceClient::new(
+        transport,
+        ClientConfig::new("http://localhost".parse().unwrap()),
+    );
+    let response = client
+        .get_source_capabilities(GetSourceCapabilitiesRequest::default())
         .await
-        .expect("CheckAvailability RPC")
+        .unwrap()
         .into_view()
         .to_owned_message();
-
-    let by_id: HashMap<String, _> = avail_resp
-        .items
-        .into_iter()
-        .map(|i| (i.candidate_id.clone(), i))
-        .collect();
-
-    assert_eq!(
-        by_id["c_complete"].state,
-        EnumValue::from(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE)
-    );
-    assert_eq!(
-        by_id["c_complete"].matched_file_names,
-        vec!["Anime.01.1080p.HEVC.FLAC.mkv"]
-    );
-    assert_eq!(by_id["c_complete"].matched_file_size_bytes, Some(3_145_728));
-
-    assert_eq!(
-        by_id["c_missing"].state,
-        EnumValue::from(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE)
-    );
-    assert_eq!(
-        by_id["c_wrong_proto"].state,
-        EnumValue::from(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE)
-    );
-
-    // 2. ResolveStream fails closed with Unimplemented until real NNTP byte-range streaming exists.
+    assert!(!response.capabilities.supports_byte_range_stream);
     let err = client
         .resolve_stream(ResolveStreamRequest {
-            candidate: MessageField::some(ReleaseCandidate {
-                candidate_id: "c_complete".into(),
-                title: "Anime 01 1080p HEVC FLAC".into(),
-                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
-                ..Default::default()
-            }),
-            raw_payload: COMPLETE_NZB.as_bytes().to_vec(),
+            candidate: Some(candidate("one")).into(),
+            raw_payload: NZB.as_bytes().to_vec(),
             ..Default::default()
         })
         .await
-        .expect_err("ResolveStream must fail closed until article streaming is implemented");
-    assert_eq!(err.code, ErrorCode::Unimplemented);
-    assert_eq!(plugin.active_session_count().await, 0);
+        .expect_err("unmounted endpoint");
+    assert_eq!(err.code, ErrorCode::FailedPrecondition);
+}
 
-    let _ = std::fs::remove_dir_all(&secret_dir);
+#[tokio::test]
+async fn mounted_stream_authorization_and_release() {
+    let (addr, base) = mount(news().await).await;
+    assert_plugin_conformance_uri(&base).await.unwrap();
+    let transport = build_http_client(&base).unwrap();
+    let config = ClientConfig::new(base).with_protocol(Protocol::Connect);
+    let lifecycle = PluginServiceClient::new(transport.clone(), config.clone());
+    let client = SourcePluginServiceClient::new(transport, config);
+    let response = client
+        .get_source_capabilities(GetSourceCapabilitiesRequest::default())
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message();
+    let caps = response.capabilities.into_option().unwrap();
+    assert!(caps.supports_byte_range_stream);
+    assert!(!caps.supports_prewarm);
+    assert!(!caps.supports_direct_redirect);
+    assert_eq!(
+        client
+            .prewarm_candidate(PrewarmCandidateRequest::default())
+            .await
+            .expect_err("prewarming not supported")
+            .code,
+        ErrorCode::Unimplemented
+    );
+
+    let mut ready = candidate("ready");
+    ready.attributes.insert("nzb_xml".into(), NZB.into());
+    let mut missing = candidate("missing");
+    missing
+        .attributes
+        .insert("nzb_xml".into(), NZB.replace("one@", "missing@"));
+    let mut wrong = candidate("wrong");
+    wrong.protocol = ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT.into();
+    let availability = client
+        .check_availability(CheckAvailabilityRequest {
+            candidates: vec![ready, missing, wrong, candidate("pending")],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message()
+        .items;
+    assert_eq!(
+        availability[0].state,
+        AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE
+    );
+    assert_eq!(availability[0].matched_file_names, vec!["clip.mkv"]);
+    assert_eq!(
+        availability[1].state,
+        AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE
+    );
+    assert_eq!(
+        availability[2].state,
+        AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE
+    );
+    assert_eq!(
+        availability[3].state,
+        AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED
+    );
+
+    let request = ResolveStreamRequest {
+        candidate: Some(candidate("pending")).into(),
+        raw_payload: NZB.as_bytes().to_vec(),
+        allow_uncached: true,
+        ..Default::default()
+    };
+    let stream = client
+        .resolve_stream(request)
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message()
+        .stream
+        .into_option()
+        .unwrap();
+    assert_eq!(stream.size_bytes, 9);
+    assert_eq!(stream.container, "mkv");
+    assert!(stream.supports_byte_range);
+    let res = get(addr, &stream.stream_url).await;
+    assert!(res.starts_with("HTTP/1.1 206"));
+    assert!(res.ends_with("345"));
+    assert!(
+        get(addr, &format!("{}x", stream.stream_url))
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    for _ in 0..2 {
+        client
+            .release_source_session(ReleaseSourceSessionRequest {
+                session_id: stream.session_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        get(addr, &stream.stream_url)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let health = lifecycle
+        .health_check(HealthCheckRequest::default())
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        health.details.get("active_sessions").map(String::as_str),
+        Some("0")
+    );
 }

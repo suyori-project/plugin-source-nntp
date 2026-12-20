@@ -1,28 +1,30 @@
-//! Protocol-generic NNTP-over-TLS Usenet streaming source plugin for Suyori.
-//!
-//! Implements `suyori.plugin.v1.PluginService` and `suyori.plugin.v1.SourcePluginService` for
-//! `RELEASE_PROTOCOL_USENET_NZB`, with pure-Rust NZB parsing, async NNTP `AUTHINFO`/`STAT`
-//! article probing over `rustls` + `webpki-roots`. Streaming and prewarming are unavailable.
+//! Protocol-generic NNTP source. Mount [try_build_axum_router] to serve ConnectRPC
+//! and signed media requests from one shared session registry.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod archive;
+mod config;
+mod http;
+mod lifecycle;
+mod media;
 pub mod nntp;
 pub mod nzb;
-
-mod config;
-mod lifecycle;
+mod session;
 mod source;
+mod upstream;
+mod yenc;
+
 pub use config::{
     DEFAULT_PROBE_SAMPLE_SEGMENTS, DEFAULT_SESSION_TTL_SECS, DEFAULT_STREAM_BASE_URL,
     NntpSourceConfig, NntpSourceError,
 };
 pub use nntp::{
-    ArticleStatus, DEFAULT_NNTP_TLS_PORT, NntpClient, NntpCredentials, NntpError, NntpProber,
-    NntpServerConfig, TcpNntpProber,
+    ArticleStatus, DEFAULT_NNTP_TLS_PORT, NntpClient, NntpCredentials, NntpError, NntpServerConfig,
 };
 pub use nzb::{NzbDocument, NzbError, NzbFile, NzbSegment, parse_nzb};
-use std::collections::HashMap;
+
 use std::sync::Arc;
 use suyori_contracts::CONTRACT_VERSION;
 use suyori_contracts::buffa::EnumValue;
@@ -31,84 +33,73 @@ use suyori_contracts::suyori::common::v1::MediaDomain;
 use suyori_contracts::suyori::plugin::v1::{
     PluginCategory, PluginManifest, SourcePluginServiceExt,
 };
-use suyori_plugin_sdk::{ManifestBuilder, PluginServer};
-use tokio::sync::RwLock;
+use suyori_plugin_sdk::{ManifestBuilder, PluginServer, axum};
 
-/// Plugin manifest identifier registered with Suyori core.
+/// Stable plugin identity.
 pub const PLUGIN_ID: &str = "source_nntp";
 
-/// Active resolved NZB streaming session stored by [`NntpSourcePlugin`].
-#[derive(Debug, Clone)]
-pub struct ActiveNntpSession {
-    /// Candidate identifier that originated this session.
-    pub candidate_id: String,
-    /// Selected primary video file metadata and ordered segments.
-    pub file: NzbFile,
-    /// Session expiration Unix timestamp in seconds.
-    pub expires_at_unix: i64,
-}
-
-#[derive(Debug)]
 struct Inner {
     config: NntpSourceConfig,
     manifest: PluginManifest,
-    prober: Option<Arc<dyn NntpProber>>,
-    sessions: RwLock<HashMap<String, ActiveNntpSession>>,
+    upstream: Option<Arc<upstream::Upstream>>,
+    sessions: Option<Arc<session::Registry>>,
 }
 
-/// Suyori `PLUGIN_CATEGORY_SOURCE` plugin handler for protocol-generic NNTP Usenet streaming.
-#[derive(Debug, Clone)]
+/// Handler shared by lifecycle and source procedures.
+#[derive(Clone)]
 pub struct NntpSourcePlugin {
     inner: Arc<Inner>,
 }
 
 impl NntpSourcePlugin {
-    /// Construct an [`NntpSourcePlugin`] from configuration, wiring a real [`TcpNntpProber`]
-    /// whenever `config.server` is configured.
+    /// RPC-only probing. A handler without the HTTP mount never issues playback URLs.
     pub fn new(config: NntpSourceConfig) -> Self {
-        let prober = config
-            .server
-            .clone()
-            .map(|srv| Arc::new(TcpNntpProber::new(srv)) as Arc<dyn NntpProber>);
-        let manifest = build_manifest(&config);
+        let upstream = config.server.clone().map(upstream::Upstream::new);
+        Self::build(config, upstream, None)
+    }
+
+    fn build(
+        config: NntpSourceConfig,
+        upstream: Option<Arc<upstream::Upstream>>,
+        sessions: Option<Arc<session::Registry>>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                manifest: build_manifest(&config),
                 config,
-                manifest,
-                prober,
-                sessions: RwLock::new(HashMap::new()),
+                upstream,
+                sessions,
             }),
         }
     }
 
-    /// Construct an [`NntpSourcePlugin`] with a custom [`NntpProber`] (useful for unit/mock tests).
-    pub fn with_prober(config: NntpSourceConfig, prober: Arc<dyn NntpProber>) -> Self {
-        let manifest = build_manifest(&config);
-        Self {
-            inner: Arc::new(Inner {
-                config,
-                manifest,
-                prober: Some(prober),
-                sessions: RwLock::new(HashMap::new()),
-            }),
-        }
-    }
-
-    /// Return the current count of tracked active NZB stream sessions.
+    /// Count live playback sessions without exposing identifiers.
     pub async fn active_session_count(&self) -> usize {
-        self.inner.sessions.read().await.len()
-    }
-
-    /// Look up a currently tracked session by ID.
-    pub async fn get_session(&self, session_id: &str) -> Option<ActiveNntpSession> {
-        self.inner.sessions.read().await.get(session_id).cloned()
+        match &self.inner.sessions {
+            Some(sessions) => sessions.count().await,
+            None => 0,
+        }
     }
 }
 
-/// Assemble a [`PluginServer`] pre-registered with `PluginService` and `SourcePluginService`.
+/// Build the production router. The stream and RPC handlers share exactly one mount.
+/// When nesting under a runner, include its prefix in the configured stream base URL.
+pub fn try_build_axum_router(config: NntpSourceConfig) -> Result<axum::Router, NntpSourceError> {
+    config.validate()?;
+    let server = config
+        .server
+        .clone()
+        .ok_or(NntpSourceError::Config("host"))?;
+    let upstream = upstream::Upstream::new(server);
+    let registry = session::Registry::new()?;
+    let routes = http::routes(registry.clone(), upstream.clone());
+    let plugin = NntpSourcePlugin::build(config, Some(upstream), Some(registry));
+    Ok(build_server_from_plugin(plugin).with_http_routes(routes))
+}
+
+/// Initialize just the ConnectRPC probe service without any media endpoints.
 pub fn build_server(config: NntpSourceConfig) -> PluginServer {
-    let plugin = NntpSourcePlugin::new(config);
-    build_server_from_plugin(plugin)
+    build_server_from_plugin(NntpSourcePlugin::new(config))
 }
 
 /// Assemble a [`PluginServer`] from an existing [`NntpSourcePlugin`] handle.
