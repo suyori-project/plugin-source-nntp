@@ -76,7 +76,7 @@ fn selects_matching_episode_in_season_pack() {
     let doc = parse_nzb(xml).expect("valid pack");
     let ep = EpisodeRef {
         season_number: Some(1),
-        episode_number: 2,
+        episode_number: Some(2),
         ..Default::default()
     };
     let selected = doc
@@ -87,7 +87,7 @@ fn selects_matching_episode_in_season_pack() {
     // Unmatched episode must return None instead of falling back to largest file.
     let missing_ep = EpisodeRef {
         season_number: Some(1),
-        episode_number: 9,
+        episode_number: Some(9),
         ..Default::default()
     };
     assert!(doc.select_primary_video_file(Some(&missing_ep)).is_none());
@@ -95,7 +95,7 @@ fn selects_matching_episode_in_season_pack() {
     // Different season must not match via bare `e01`.
     let wrong_season = EpisodeRef {
         season_number: Some(2),
-        episode_number: 1,
+        episode_number: Some(1),
         ..Default::default()
     };
     assert!(doc.select_primary_video_file(Some(&wrong_season)).is_none());
@@ -131,7 +131,7 @@ fn rejects_malformed_documents_and_unsafe_ids() {
 #[test]
 fn episode_matching_uses_complete_numbers_and_rejects_samples() {
     let ep = EpisodeRef {
-        episode_number: 1,
+        episode_number: Some(1),
         season_number: Some(1),
         ..Default::default()
     };

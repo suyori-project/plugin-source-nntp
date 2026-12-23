@@ -144,13 +144,13 @@ fn matches_episode(stem: &str, episode: &EpisodeRef) -> bool {
             && let Ok(n) = ep.parse::<u32>()
         {
             return episode.season_number.is_none_or(|requested| s == requested)
-                && n == episode.episode_number;
+                && episode.episode_number == Some(n);
         }
         if let Some(number) = token.strip_prefix('e').and_then(|s| s.parse::<u32>().ok()) {
-            return number == episode.episode_number;
+            return episode.episode_number == Some(number);
         }
         if let Ok(n) = token.parse::<u32>() {
-            bare_match |= n == episode.episode_number || episode.absolute_number == Some(n);
+            bare_match |= episode.episode_number == Some(n) || episode.absolute_number == Some(n);
         }
     }
     bare_match
