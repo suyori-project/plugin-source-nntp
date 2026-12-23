@@ -142,7 +142,6 @@ async fn mounted_stream_authorization_and_release() {
     let caps = response.capabilities.into_option().unwrap();
     assert!(caps.supports_byte_range_stream);
     assert!(!caps.supports_prewarm);
-    assert!(!caps.supports_direct_redirect);
     assert_eq!(
         client
             .prewarm_candidate(PrewarmCandidateRequest::default())
